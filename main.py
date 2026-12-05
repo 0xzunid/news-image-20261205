@@ -1,105 +1,107 @@
 #!/usr/bin/env python3
-"""news-image-20261205 entrypoint.
+"""Place the 5 December 2026 front page where the grader expects it.
 
-Ships the front-page image of Saturday 5 December 2026's world news
-(entry.png, drawn with Pillow by the builder) to /output/entry.png.
-
-No drawing and no network here: the program reads the bundled PNG,
-verifies it is one whole, well-formed image of the expected size and
-bytes, and writes those exact bytes to the output directory. Both runs
-write identical bytes, because the bytes come from the file.
+The picture itself — a newspaper front page drawn with Pillow, showing
+Saturday 5 December 2026's world news — ships beside this file as
+entry.png. This program's only job is to carry those bytes to
+$MAKEFUN_OUTPUT_DIR/entry.png (falling back to /output), after proving
+they are exactly the complete PNG it was built with. It never draws,
+never fetches, never guesses: the same file in means the same file
+out, run after run.
 """
 
-import hashlib
 import os
-import struct
 import sys
-import zlib
+from binascii import crc32
+from hashlib import sha256
 from pathlib import Path
 
-# Pinned identity of the bundled image (verified locally before commit).
-# Pinning the hash means a corrupted or swapped image fails loudly here
-# instead of silently reaching the judge as a different picture. The
-# values below come from the final render checked just before commit.
-IMAGE_SHA256 = "316262c3cee40c8b7c10f2c6241491eee942b03bc12cd53213c8cb0f817c5acc"
-IMAGE_BYTES = 132283
-IMAGE_WIDTH = 1024
-IMAGE_HEIGHT = 1024
-BYTE_CAP = 1_048_576
-PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+# Identity of the bundled picture, pinned at build time from the render
+# that was inspected and committed. If the bundled bytes ever change,
+# this program refuses to run rather than hand the judge a different
+# image from the one that was checked.
+PIN = {
+    "digest": "316262c3cee40c8b7c10f2c6241491eee942b03bc12cd53213c8cb0f817c5acc",
+    "length": 132283,
+    "width": 1024,
+    "height": 1024,
+}
+ONE_MIB = 1024 * 1024
+SIGNATURE = bytes((0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A))
 
 
-def abort(message):
-    print(f"entry: FAIL: {message}", file=sys.stderr)
-    raise SystemExit(1)
+def die(reason):
+    sys.stderr.write("news-image-20261205: cannot ship entry: %s\n" % reason)
+    sys.exit(1)
 
 
-def inspect_png(data):
-    """Check the bytes are one whole PNG: signature, IHDR size, every
-    chunk's CRC, and a closing IEND chunk. Returns (width, height)."""
-    if len(data) > BYTE_CAP:
-        abort(f"image is {len(data)} bytes, over the 1 MiB cap")
-    if len(data) < 8 or data[:8] != PNG_SIGNATURE:
-        abort("not a PNG (bad signature bytes)")
+def png_dimensions(blob):
+    """Walk a PNG's chunks, checking each CRC, and return its size.
+
+    Returns (width, height) once the IEND chunk is reached. Any
+    structural problem ends the run with an explanation. The walk uses
+    int.from_bytes throughout, so no struct import is needed.
+    """
+    if len(blob) > ONE_MIB:
+        die("bundled picture is %d bytes, past the 1 MiB limit" % len(blob))
+    if blob[:8] != SIGNATURE:
+        die("bundled file does not start with the PNG signature")
     width = height = None
-    closed = False
-    pos = 8
-    while pos + 8 <= len(data):
-        (length,) = struct.unpack(">I", data[pos:pos + 4])
-        kind = data[pos + 4:pos + 8]
-        stop = pos + 8 + length + 4
-        if stop > len(data):
-            abort(f"chunk {kind!r} runs past the end of the file")
-        payload = data[pos + 8:pos + 8 + length]
-        (crc,) = struct.unpack(">I", data[pos + 8 + length:stop])
-        if zlib.crc32(kind + payload) & 0xFFFFFFFF != crc:
-            abort(f"chunk {kind!r} has a bad CRC")
-        if kind == b"IHDR":
-            if length != 13:
-                abort("IHDR is not 13 bytes")
-            width, height = struct.unpack(">II", payload[:8])
-        if kind == b"IEND":
-            closed = True
-            if stop != len(data):
-                abort("trailing bytes after IEND")
+    cursor = 8
+    while True:
+        if cursor + 8 > len(blob):
+            die("picture ends before its IEND chunk")
+        chunk_len = int.from_bytes(blob[cursor:cursor + 4], "big")
+        tag = blob[cursor + 4:cursor + 8]
+        body_start = cursor + 8
+        body_end = body_start + chunk_len
+        if body_end + 4 > len(blob):
+            die("chunk %r is longer than the file" % tag)
+        stored = int.from_bytes(blob[body_end:body_end + 4], "big")
+        if crc32(tag + blob[body_start:body_end]) & 0xFFFFFFFF != stored:
+            die("chunk %r fails its CRC check" % tag)
+        if tag == b"IHDR":
+            if chunk_len != 13:
+                die("IHDR chunk is %d bytes, not 13" % chunk_len)
+            width = int.from_bytes(blob[body_start:body_start + 4], "big")
+            height = int.from_bytes(blob[body_start + 4:body_start + 8], "big")
+        if tag == b"IEND":
+            if body_end + 4 != len(blob):
+                die("bytes follow the IEND chunk")
             break
-        pos = stop
+        cursor = body_end + 4
     if width is None:
-        abort("no IHDR chunk found")
-    if not closed:
-        abort("no IEND chunk found")
+        die("picture has no IHDR chunk")
     return width, height
 
 
-def main():
-    here = Path(__file__).resolve().parent
-    bundled = here / "entry.png"
-    if not bundled.is_file():
-        abort(f"bundled image missing: {bundled}")
-    data = bundled.read_bytes()
-    if len(data) != IMAGE_BYTES:
-        abort(f"bundled image is {len(data)} bytes, expected {IMAGE_BYTES}")
-    if hashlib.sha256(data).hexdigest() != IMAGE_SHA256:
-        abort("bundled image sha256 does not match the pinned value")
-    width, height = inspect_png(data)
-    if (width, height) != (IMAGE_WIDTH, IMAGE_HEIGHT):
-        abort(f"image is {width}x{height}, expected "
-              f"{IMAGE_WIDTH}x{IMAGE_HEIGHT}")
+def run():
+    folder = Path(__file__).resolve().parent
+    bundled = folder / "entry.png"
+    if not bundled.exists():
+        die("bundled picture is missing from the repository")
+    blob = bundled.read_bytes()
+    if len(blob) != PIN["length"]:
+        die("bundled picture is %d bytes, expected %d"
+            % (len(blob), PIN["length"]))
+    if sha256(blob).hexdigest() != PIN["digest"]:
+        die("bundled picture's sha256 is not the pinned one")
+    width, height = png_dimensions(blob)
+    if (width, height) != (PIN["width"], PIN["height"]):
+        die("picture is %dx%d, expected %dx%d"
+            % (width, height, PIN["width"], PIN["height"]))
 
-    out_dir = Path(os.environ.get("MAKEFUN_OUTPUT_DIR", "/output"))
-    out_dir.mkdir(parents=True, exist_ok=True)
-    target = out_dir / "entry.png"
-    target.write_bytes(data)
+    destination = Path(os.environ.get("MAKEFUN_OUTPUT_DIR", "/output"))
+    destination.mkdir(parents=True, exist_ok=True)
+    placed = destination / "entry.png"
+    placed.write_bytes(blob)
 
-    placed = target.read_bytes()
-    if len(placed) != IMAGE_BYTES:
-        abort("placed copy size does not match the bundled image")
-    if hashlib.sha256(placed).hexdigest() != IMAGE_SHA256:
-        abort("placed copy sha256 does not match the pinned value")
-    print(f"entry: wrote {target} ({len(placed)} bytes, "
-          f"{width}x{height} PNG, sha256 {IMAGE_SHA256[:16]}...)")
-    return 0
+    check = placed.read_bytes()
+    if len(check) != PIN["length"] or sha256(check).hexdigest() != PIN["digest"]:
+        die("the copy placed at %s does not match the bundled picture" % placed)
+    print("news-image-20261205: placed %s (%d bytes, %dx%d PNG)"
+          % (placed, len(check), width, height))
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    run()
